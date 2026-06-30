@@ -1,0 +1,535 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HEALFS_VERSION="0.1.0"
+HEALFS_DIR="${HEALFS_DIR:-/usr/local/lib/healfs}"
+HEALFS_CONFIG="${HEALFS_CONFIG:-/etc/healfs/healfs.conf}"
+HEALFS_LOG="${HEALFS_LOG:-/var/log/healfs.log}"
+HEALFS_REPO="evangit2/healfs"
+
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
+info() { echo -e "${BLUE}[healfs]${NC} $*"; }
+ok()   { echo -e "${GREEN}[healfs]${NC} $*"; }
+warn() { echo -e "${YELLOW}[healfs]${NC} $*"; }
+err()  { echo -e "${RED}[healfs]${NC} $*"; }
+
+# ── Auto-detect helpers ──────────────────────────────
+
+_detect_pool_exec() {
+    # Try mergerfs-pool.service first (the actual pool), then any other mergerfs service
+    for svc in \
+        /etc/systemd/system/mergerfs-pool.service \
+        /usr/lib/systemd/system/mergerfs-pool.service \
+        /etc/systemd/system/mergerfs*.service \
+        /usr/lib/systemd/system/mergerfs*.service; do
+        [ -f "$svc" ] || continue
+        local execstart
+        execstart=$(grep -oP '^ExecStart=\K.*' "$svc" 2>/dev/null | head -1)
+        # Skip entries that are just scripts/monitors, not actual mergerfs mounts
+        [ -n "$execstart" ] || continue
+        echo "$svc" | grep -q 'mergerfs-pool' || continue
+        echo "$execstart"
+        return 0
+    done
+    return 1
+}
+
+_detect_pool_fstab() {
+    grep -m1 'mergerfs' /etc/fstab 2>/dev/null || return 1
+}
+
+_detect_pool_mount() {
+    mount | grep 'fuse.mergerfs' | head -1 || return 1
+}
+
+detect_pool() {
+    _detect_pool_exec || _detect_pool_fstab || _detect_pool_mount || return 1
+}
+
+extract_mount_point() {
+    local cfg="$1"
+    # ExecStart: last /mnt/ path
+    if echo "$cfg" | grep -q 'mergerfs.*-o'; then
+        echo "$cfg" | grep -oE '/mnt/[^[:space:]]+' | tail -1
+        return 0
+    fi
+    # fstab: field 2
+    if echo "$cfg" | grep -q '^/mnt/\|^UUID='; then
+        echo "$cfg" | awk '{print $2}'
+        return 0
+    fi
+    # mount output: field 3
+    echo "$cfg" | awk '{print $3}'
+}
+
+extract_drives() {
+    local cfg="$1"
+    # For ExecStart, find all /mnt/ paths except the last (mount point)
+    if echo "$cfg" | grep -q 'mergerfs'; then
+        echo "$cfg" | grep -oE '/mnt/[^[:space:]]+' | head -n -1 | tr ':' '\n'
+        return 0
+    fi
+    # fstab source field
+    if echo "$cfg" | grep -q '^/mnt/\|^UUID='; then
+        local src
+        src=$(echo "$cfg" | awk '{print $1}')
+        echo "$src" | tr ':' '\n'
+        return 0
+    fi
+    # Active mount: reverse from /proc/mounts
+    local mnt_src
+    mnt_src=$(grep 'fuse.mergerfs' /proc/mounts 2>/dev/null | awk '{print $1}' | head -1)
+    if [ -n "$mnt_src" ]; then
+        echo "$mnt_src" | tr ':' '\n'
+    fi
+}
+
+# ── Commands ─────────────────────────────────────────
+
+cmd_install() {
+    info "Detecting pool configuration..."
+    
+    local pool_cfg mount_point drives
+    pool_cfg=$(detect_pool) || { err "No mergerfs pool found. Is mergerfs configured?"; exit 1; }
+    mount_point=$(extract_mount_point "$pool_cfg") || { err "Could not detect mount point"; exit 1; }
+    drives=$(extract_drives "$pool_cfg") || { err "Could not detect drives"; exit 1; }
+    
+    ok "Pool mount: $mount_point"
+    local drive_count
+    drive_count=$(echo "$drives" | wc -l)
+    ok "Drives: $drive_count found"
+    echo "$drives" | while read -r d; do
+        [ -d "$d" ] && ok "  $d" || warn "  $d (not mounted)"
+    done
+    
+    # Check root for install steps
+    if [ "$(id -u)" -ne 0 ]; then
+        info "Restarting as root for system install..."
+        exec sudo -E "$0" install "$@"
+    fi
+    
+    # Build config
+    mkdir -p "$(dirname "$HEALFS_CONFIG")"
+    cat > "$HEALFS_CONFIG" <<EOF
+# healfs configuration
+# Auto-generated $(date)
+
+POOL_MOUNT="$mount_point"
+DRIVES="$(echo "$drives" | tr '\n' ' ')"
+
+# Health check interval (minutes)
+CHECK_INTERVAL=5
+
+# Minimum free space per drive (GB)
+MIN_FREE_SPACE=10
+
+# Auto-fix file permissions
+FIX_PERMISSIONS=true
+
+# Attempt fsck recovery
+AUTO_FSCK=true
+
+# Restart NFS when pool changes
+MANAGE_NFS=true
+
+# Drop flag file when drive ejected
+MEDIA_FLAG_ENABLED=true
+MEDIA_FLAG_PATH="$mount_point/.healfs_drive_ejected"
+
+# Media server integration (set on your media server, not storage server)
+# SONARR_URL=http://localhost:8989/api/v3
+# SONARR_API_KEY=your-key
+# RADARR_URL=http://localhost:7878/api/v3
+# RADARR_API_KEY=your-key
+EOF
+    chmod 644 "$HEALFS_CONFIG"
+    ok "Config: $HEALFS_CONFIG"
+    
+    # Install library
+    mkdir -p "$HEALFS_DIR"
+    
+    # Monitor script
+    cat > "$HEALFS_DIR/monitor.sh" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+CONFIG="${HEALFS_CONFIG:-/etc/healfs/healfs.conf}"
+LOG="${HEALFS_LOG:-/var/log/healfs.log}"
+[ -f "$CONFIG" ] && source "$CONFIG"
+touch "$LOG" 2>/dev/null || LOG="/tmp/healfs.log"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $1" | tee -a "$LOG" >/dev/null; }
+
+
+RESTART_NEEDED=0
+DRIVE_EJECTED=0
+FAILED_DRIVES=""
+IFS=' ' read -ra DRIVE_LIST <<< "${DRIVES:-}"
+
+for drive in "${DRIVE_LIST[@]}"; do
+    [ -d "$drive" ] || continue
+    dev=$(mount | grep " $drive " | awk '{print $1}')
+    if ! touch "$drive/.healfs_test" 2>/dev/null; then
+        log "ERROR: $drive ($dev) is NOT writable"
+        FAILED_DRIVES="$FAILED_DRIVES $drive"
+        RESTART_NEEDED=1
+        
+        if [ "${AUTO_FSCK:-true}" = "true" ]; then
+            mount_opts=$(mount | grep " $drive " | awk -F'[()]' '{print $2}')
+            if echo "$mount_opts" | grep -q 'ro'; then
+                log "  Attempting fsck on $dev..."
+                if umount "$drive" 2>/dev/null; then
+                    if fsck -y "$dev" >/dev/null 2>&1; then
+                        mount "$dev" "$drive" 2>/dev/null
+                        if touch "$drive/.healfs_test" 2>/dev/null; then
+                            log "  RECOVERED: $drive"
+                            rm -f "$drive/.healfs_test"
+                        else
+                            log "  fsck done but still not writable"
+                            DRIVE_EJECTED=1
+                        fi
+                    else
+                        log "  fsck failed"
+                        DRIVE_EJECTED=1
+                    fi
+                else
+                    log "  Cannot unmount for fsck"
+                    DRIVE_EJECTED=1
+                fi
+            else
+                log "  Drive rw but not writable"
+                mount -o remount,ro "$drive" 2>/dev/null
+                DRIVE_EJECTED=1
+            fi
+        else
+            DRIVE_EJECTED=1
+        fi
+    else
+        rm -f "$drive/.healfs_test"
+    fi
+done
+
+# Eject from systemd service
+if [ $DRIVE_EJECTED -eq 1 ] && [ -f /etc/systemd/system/mergerfs-pool.service ]; then
+    for drive in $FAILED_DRIVES; do
+        if grep -q "$drive" /etc/systemd/system/mergerfs-pool.service 2>/dev/null; then
+            log "Ejecting $drive from pool"
+            ESC=$(echo "$drive" | sed 's|/|\\/|g')
+            sed -i "/ExecStart=/s|$ESC:||g; /ExecStart=/s|:$ESC||g; /ExecStart=/s|$ESC ||g" /etc/systemd/system/mergerfs-pool.service 2>/dev/null || true
+            sed -i "/RequiresMountsFor=/s|$drive ||g; /RequiresMountsFor=/s| $drive||g" /etc/systemd/system/mergerfs-pool.service 2>/dev/null || true
+            systemctl daemon-reload 2>/dev/null || true
+            RESTART_NEEDED=1
+        fi
+    done
+fi
+
+if [ $RESTART_NEEDED -eq 1 ]; then
+    log "RESTARTING pool..."
+    systemctl restart mergerfs-pool.service 2>/dev/null || systemctl restart mnt-storage.mount 2>/dev/null || true
+    sleep 3
+    
+    if mountpoint -q "${POOL_MOUNT:-/mnt/storage}" 2>/dev/null; then
+        log "Pool restarted"
+        if [ "${MANAGE_NFS:-true}" = "true" ]; then
+            systemctl restart nfs-server 2>/dev/null || systemctl restart nfs-kernel-server 2>/dev/null || true
+            log "NFS restarted"
+        fi
+        if [ $DRIVE_EJECTED -eq 1 ] && [ "${MEDIA_FLAG_ENABLED:-false}" = "true" ]; then
+            touch "${MEDIA_FLAG_PATH:-}" 2>/dev/null && log "Drive ejected flag set"
+        fi
+    else
+        log "CRITICAL: Pool mount missing after restart!"
+    fi
+fi
+
+# Permission fix
+MINUTE=$(date +%M | sed 's/^0//')
+if [ "${FIX_PERMISSIONS:-true}" = "true" ] && [ "$MINUTE" -lt 5 ]; then
+    for d in "${POOL_MOUNT:-}"/*; do
+        [ -d "$d" ] || continue
+        broken=$(find "$d" -maxdepth 3 -type f ! -perm -g=r 2>/dev/null | wc -l)
+        [ "$broken" -gt 0 ] && {
+            log "Fixing $broken bad perms in $(basename "$d")"
+            find "$d" -maxdepth 3 -type f ! -perm -g=r -exec chmod g+r {} + 2>/dev/null
+        }
+    done
+fi
+
+pool_size=$(df -h "${POOL_MOUNT:-/mnt/storage}" 2>/dev/null | tail -1 | awk '{print $2}')
+log "Health check: pool=$pool_size"
+EOF
+    chmod +x "$HEALFS_DIR/monitor.sh"
+    ok "Monitor: $HEALFS_DIR/monitor.sh"
+    
+    # Install systemd
+    cat > /etc/systemd/system/healfs-monitor.service <<EOF
+[Unit]
+Description=Healfs Pool Monitor
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=$HEALFS_DIR/monitor.sh
+EOF
+    
+    cat > /etc/systemd/system/healfs-monitor.timer <<EOF
+[Unit]
+Description=Healfs monitor every ${CHECK_INTERVAL:-5}min
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=${CHECK_INTERVAL:-5}min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    
+    systemctl daemon-reload
+    systemctl enable healfs-monitor.timer
+    systemctl start healfs-monitor.timer
+    ok "Timer: healfs-monitor.timer enabled"
+    
+    # First check
+    info "Running first health check..."
+    bash "$HEALFS_DIR/monitor.sh" 2>&1 | tail -3
+    
+    ok "healfs v$HEALFS_VERSION installed!"
+    info "Commands: healfs status | healfs check | healfs logs"
+}
+
+cmd_status() {
+    [ -f "$HEALFS_CONFIG" ] || { err "Not installed. Run: healfs install"; exit 1; }
+    source "$HEALFS_CONFIG"
+    
+    echo "healfs v$HEALFS_VERSION"
+    echo
+    
+    info "Pool: $POOL_MOUNT"
+    if mountpoint -q "$POOL_MOUNT" 2>/dev/null; then
+        df -h "$POOL_MOUNT" | tail -1 | awk '{print "  Size: "$2 "  Used: "$3 "  Avail: "$4 "  Use%: "$5}'
+    else
+        err "  NOT MOUNTED"
+    fi
+    
+    echo
+    info "Drives:"
+    IFS=' ' read -ra DRIVE_LIST <<< "$DRIVES"
+    for d in "${DRIVE_LIST[@]}"; do
+        [ -d "$d" ] || { warn "  $d (not mounted)"; continue; }
+        if touch "$d/.healfs_test" 2>/dev/null; then
+            rm -f "$d/.healfs_test"
+            ok "  $d (healthy)"
+        else
+            err "  $d (NOT WRITABLE)"
+        fi
+    done
+    
+    echo
+    if systemctl is-active healfs-monitor.timer >/dev/null 2>&1; then
+        ok "Timer: active"
+    else
+        warn "Timer: not active"
+    fi
+    
+    echo
+    info "Last check:"
+    tail -3 "$HEALFS_LOG" 2>/dev/null || echo "  (no logs)"
+}
+
+cmd_check() {
+    [ -f "$HEALFS_CONFIG" ] || { err "Not installed"; exit 1; }
+    info "Running health check..."
+    bash "$HEALFS_DIR/monitor.sh"
+}
+
+cmd_logs() {
+    [ -f "$HEALFS_LOG" ] || { err "No logs"; exit 1; }
+    tail -f "$HEALFS_LOG"
+}
+
+cmd_config() {
+    ${EDITOR:-nano} "$HEALFS_CONFIG"
+}
+
+cmd_update() {
+    info "Checking for updates..."
+    
+    local latest
+    latest=$(curl -fsSL "https://api.github.com/repos/$HEALFS_REPO/releases/latest" 2>/dev/null | grep -oP '"tag_name": "\K[^"]+' || echo "")
+    [ -z "$latest" ] && { warn "Cannot check updates (no network?)"; exit 1; }
+    
+    if [ "$latest" = "v$HEALFS_VERSION" ]; then
+        ok "Already up to date: v$HEALFS_VERSION"
+        return 0
+    fi
+    
+    info "New version: $latest (current: v$HEALFS_VERSION)"
+    read -p "Update now? [Y/n] " -n 1 -r
+    echo
+    [[ $REPLY =~ ^[Nn]$ ]] && exit 0
+    
+    # Download to .new, validate, swap
+    local raw_base="https://raw.githubusercontent.com/$HEALFS_REPO/main"
+    local bin_path="$(command -v healfs 2>/dev/null)"
+    [ -z "$bin_path" ] && bin_path="/usr/local/bin/healfs"
+    
+    # Clean stale .new
+    rm -f "${bin_path}.new" 2>/dev/null
+    
+    info "Downloading..."
+    if ! curl -fsSL "$raw_base/bin/healfs" -o "${bin_path}.new" 2>/dev/null; then
+        err "Download failed"
+        exit 1
+    fi
+    
+    # Validate
+    if ! grep -q 'HEALFS_VERSION=' "${bin_path}.new" 2>/dev/null; then
+        rm -f "${bin_path}.new"
+        err "Downloaded file doesn't look like healfs — aborted"
+        exit 1
+    fi
+    
+    # Atomic swap: old -> .bak, .new -> script
+    rm -f "${bin_path}.bak" 2>/dev/null
+    mv "$bin_path" "${bin_path}.bak"
+    mv "${bin_path}.new" "$bin_path"
+    chmod +x "$bin_path"
+    
+    ok "Updated to $latest"
+    ok "Backup: ${bin_path}.bak"
+    ok "Run: healfs --version"
+}
+
+cmd_uninstall() {
+    warn "Uninstalling healfs..."
+    systemctl stop healfs-monitor.timer 2>/dev/null || true
+    systemctl disable healfs-monitor.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/healfs-monitor.*
+    rm -rf "$HEALFS_DIR"
+    rm -f "$HEALFS_CONFIG"
+    systemctl daemon-reload
+    ok "healfs uninstalled"
+}
+
+# ── Auto-detect bare args ────────────────────────────
+# healfs /mnt/sda        -> healfs recover /mnt/sda
+# healfs /mnt/storage    -> healfs status (if it's the mount point)
+
+maybe_recover_or_eject() {
+    local arg="$1"
+    if [ -d "$arg" ] && mount | grep -q " $arg "; then
+        if echo "$arg" | grep -qE '^/mnt/sd[a-z]'; then
+            info "Detected drive path. Running: healfs recover $arg"
+            cmd_recover "$arg"
+        elif [ "$arg" = "$(source "$HEALFS_CONFIG" 2>/dev/null; echo "$POOL_MOUNT")" ]; then
+            info "Detected pool mount. Running: healfs status"
+            cmd_status
+        else
+            err "Unknown path: $arg"
+            exit 1
+        fi
+    else
+        err "Unknown command or path: $arg"
+        exit 1
+    fi
+}
+
+cmd_recover() {
+    local drive="${1:-}"
+    [ -z "$drive" ] && { err "Usage: healfs recover /mnt/sdX"; exit 1; }
+    [ -d "$drive" ] || { err "Drive not found: $drive"; exit 1; }
+    
+    local dev
+    dev=$(mount | grep " $drive " | awk '{print $1}')
+    [ -z "$dev" ] && { err "Not mounted: $drive"; exit 1; }
+    
+    info "Recovering $drive ($dev)..."
+    
+    if touch "$drive/.healfs_test" 2>/dev/null; then
+        rm -f "$drive/.healfs_test"
+        ok "$drive is already writable — no recovery needed"
+        return 0
+    fi
+    
+    info "Unmounting..."
+    umount "$drive" 2>/dev/null || { err "Cannot unmount (in use?)"; exit 1; }
+    
+    info "Running fsck..."
+    fsck -y "$dev"
+    
+    info "Remounting..."
+    mount "$dev" "$drive"
+    
+    if touch "$drive/.healfs_test" 2>/dev/null; then
+        rm -f "$drive/.healfs_test"
+        ok "$drive recovered successfully!"
+        info "Run 'healfs install' to re-add to pool if it was ejected"
+    else
+        err "$drive still not writable after fsck"
+        exit 1
+    fi
+}
+
+cmd_eject() {
+    local drive="${1:-}"
+    [ -z "$drive" ] && { err "Usage: healfs eject /mnt/sdX"; exit 1; }
+    [ -d "$drive" ] || { err "Drive not found: $drive"; exit 1; }
+    
+    source "$HEALFS_CONFIG"
+    
+    if ! grep -q "$drive" /etc/systemd/system/mergerfs-pool.service 2>/dev/null; then
+        warn "$drive not in pool config"
+    fi
+    
+    info "Ejecting $drive from pool..."
+    ESC=$(echo "$drive" | sed 's|/|\\/|g')
+    sed -i "/ExecStart=/s|$ESC:||g; /ExecStart=/s|:$ESC||g; /ExecStart=/s|$ESC ||g" /etc/systemd/system/mergerfs-pool.service 2>/dev/null || true
+    sed -i "/RequiresMountsFor=/s|$drive ||g; /RequiresMountsFor=/s| $drive||g" /etc/systemd/system/mergerfs-pool.service 2>/dev/null || true
+    systemctl daemon-reload
+    systemctl restart mergerfs-pool.service
+    ok "$drive ejected. Pool restarted."
+}
+
+# ── Main ─────────────────────────────────────────────
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+    install)   cmd_install "$@" ;;
+    status)    cmd_status "$@" ;;
+    check)     cmd_check "$@" ;;
+    logs)      cmd_logs "$@" ;;
+    config)    cmd_config "$@" ;;
+    update)    cmd_update "$@" ;;
+    recover)   cmd_recover "$@" ;;
+    eject)     cmd_eject "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    --version|version|-v)
+        echo "healfs v$HEALFS_VERSION"
+        ;;
+    *)
+        # Auto-detect bare path
+        if [ -d "$cmd" ]; then
+            maybe_recover_or_eject "$cmd"
+        else
+            echo "healfs v$HEALFS_VERSION"
+            echo
+            echo "Usage: healfs <command>"
+            echo
+            echo "Commands:"
+            echo "  install     Auto-detect pool, install systemd monitor"
+            echo "  status      Show pool health and drive status"
+            echo "  check       Run one-shot health check"
+            echo "  recover     Manually fsck + re-add a drive"
+            echo "  eject       Remove a drive from pool"
+            echo "  logs        Tail monitor logs"
+            echo "  config      Edit configuration"
+            echo "  update      Self-update from GitHub"
+            echo "  uninstall   Remove healfs"
+            echo
+            echo "Bare path: healfs /mnt/sdX  (auto-detects recover)"
+            exit 1
+        fi
+        ;;
+esac
