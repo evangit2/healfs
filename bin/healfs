@@ -277,7 +277,7 @@ Description=Healfs monitor every ${CHECK_INTERVAL:-5}min
 
 [Timer]
 OnBootSec=2min
-OnUnitActiveSec=${CHECK_INTERVAL:-5}min
+OnCalendar=*:0/${CHECK_INTERVAL:-5}
 Persistent=true
 
 [Install]
