@@ -8,6 +8,24 @@ Auto-healing [mergerfs](https://github.com/trapexit/mergerfs) pool monitor. Dete
 curl -fsSL https://raw.githubusercontent.com/evangit2/healfs/main/install.sh | sudo bash
 ```
 
+**For AI agents** (Hermes, Claude Code, etc.) — paste this context block into your agent's memory, skill file, or `.cursorrules` so it knows how healfs works without reading the source:
+
+```
+healfs — mergerfs pool auto-healer (github.com/evangit2/healfs)
+Binary: /usr/local/bin/healfs | Config: /etc/healfs/healfs.conf | Log: /var/log/healfs.log
+Monitor: /usr/local/lib/healfs/monitor.sh | Timer: healfs-monitor.timer (every 5 min)
+Detects pool from mergerfs-pool.service ExecStart, /etc/fstab, or active fuse.mergerfs mount.
+Extracts colon-separated drive list + mount point automatically.
+Health check: touches .healfs_test on each drive → if unwritable: fsck -y, remount, re-test.
+fsck fail or can't unmount → sed drive out of mergerfs-pool.service, daemon-reload, restart pool + NFS.
+Drops flag file at $POOL_MOUNT/.healfs_drive_ejected for media server companion script.
+Permission fix: find -maxdepth 3 ! -perm -g=r → chmod g+r (first 5 min of each hour).
+Commands: install|status|check|recover <drive>|eject <drive>|logs|config|update|uninstall
+Bare path arg auto-detects: /mnt/sdX → recover, /mnt/storage → status.
+Config keys: POOL_MOUNT, DRIVES, CHECK_INTERVAL, MIN_FREE_SPACE, FIX_PERMISSIONS, AUTO_FSCK, MANAGE_NFS, MEDIA_FLAG_ENABLED, MEDIA_FLAG_PATH.
+No hot-reload: systemctl restart healfs-monitor.timer after config edits.
+```
+
 ## What It Does
 
 Every 5 minutes, healfs checks every drive in your mergerfs pool:
