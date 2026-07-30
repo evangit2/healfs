@@ -78,6 +78,8 @@ fi
 
 chmod +x "$TMP/healfs.new"
 mv "$TMP/healfs.new" "$INSTALL_DIR/healfs"
+chown root:root "$INSTALL_DIR/healfs" 2>/dev/null || true
+chmod 755 "$INSTALL_DIR/healfs"
 
 echo "✅ Binary installed to $INSTALL_DIR/healfs"
 echo
