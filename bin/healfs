@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HEALFS_VERSION="0.1.0"
+HEALFS_VERSION="0.2.0"
 HEALFS_DIR="${HEALFS_DIR:-/usr/local/lib/healfs}"
 HEALFS_CONFIG="${HEALFS_CONFIG:-/etc/healfs/healfs.conf}"
 HEALFS_LOG="${HEALFS_LOG:-/var/log/healfs.log}"
@@ -167,14 +167,21 @@ IFS=' ' read -ra DRIVE_LIST <<< "${DRIVES:-}"
 
 for drive in "${DRIVE_LIST[@]}"; do
     [ -d "$drive" ] || continue
-    dev=$(mount | grep " $drive " | awk '{print $1}')
+    dev=$(mount | grep " $drive " | awk '{print $1}' || true)
+    if [ -z "$dev" ]; then
+        log "ERROR: $drive — stale mountpoint (directory exists but no device mounted)"
+        FAILED_DRIVES="$FAILED_DRIVES $drive"
+        RESTART_NEEDED=1
+        DRIVE_EJECTED=1
+        continue
+    fi
     if ! touch "$drive/.healfs_test" 2>/dev/null; then
         log "ERROR: $drive ($dev) is NOT writable"
         FAILED_DRIVES="$FAILED_DRIVES $drive"
         RESTART_NEEDED=1
         
         if [ "${AUTO_FSCK:-true}" = "true" ]; then
-            mount_opts=$(mount | grep " $drive " | awk -F'[()]' '{print $2}')
+            mount_opts=$(mount | grep " $drive " | awk -F'[()]' '{print $2}' || true)
             if echo "$mount_opts" | grep -q 'ro'; then
                 log "  Attempting fsck on $dev..."
                 if umount "$drive" 2>/dev/null; then
@@ -316,8 +323,9 @@ cmd_status() {
     IFS=' ' read -ra DRIVE_LIST <<< "$DRIVES"
     for d in "${DRIVE_LIST[@]}"; do
         [ -d "$d" ] || { warn "  $d (not mounted)"; continue; }
-        if touch "$d/.healfs_test" 2>/dev/null; then
-            rm -f "$d/.healfs_test"
+        # Try as current user first, fall back to sudo -n (non-interactive) for root-owned drives
+        if touch "$d/.healfs_test" 2>/dev/null || sudo -n touch "$d/.healfs_test" 2>/dev/null; then
+            rm -f "$d/.healfs_test" 2>/dev/null; sudo -n rm -f "$d/.healfs_test" 2>/dev/null
             ok "  $d (healthy)"
         else
             err "  $d (NOT WRITABLE)"
@@ -440,7 +448,7 @@ cmd_recover() {
     [ -d "$drive" ] || { err "Drive not found: $drive"; exit 1; }
     
     local dev
-    dev=$(mount | grep " $drive " | awk '{print $1}')
+    dev=$(mount | grep " $drive " | awk '{print $1}' || true)
     [ -z "$dev" ] && { err "Not mounted: $drive"; exit 1; }
     
     info "Recovering $drive ($dev)..."
