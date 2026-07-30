@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HEALFS_VERSION="0.2.0"
+HEALFS_VERSION="0.2.1"
 HEALFS_DIR="${HEALFS_DIR:-/usr/local/lib/healfs}"
 HEALFS_CONFIG="${HEALFS_CONFIG:-/etc/healfs/healfs.conf}"
 HEALFS_LOG="${HEALFS_LOG:-/var/log/healfs.log}"
@@ -325,7 +325,8 @@ cmd_status() {
         [ -d "$d" ] || { warn "  $d (not mounted)"; continue; }
         # Try as current user first, fall back to sudo -n (non-interactive) for root-owned drives
         if touch "$d/.healfs_test" 2>/dev/null || sudo -n touch "$d/.healfs_test" 2>/dev/null; then
-            rm -f "$d/.healfs_test" 2>/dev/null; sudo -n rm -f "$d/.healfs_test" 2>/dev/null
+            rm -f "$d/.healfs_test" 2>/dev/null || true
+            sudo -n rm -f "$d/.healfs_test" 2>/dev/null || true
             ok "  $d (healthy)"
         else
             err "  $d (NOT WRITABLE)"
